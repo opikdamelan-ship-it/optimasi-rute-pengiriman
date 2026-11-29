@@ -5,6 +5,7 @@ import time
 import shutil
 import datetime
 import tempfile
+import threading
 from urllib.parse import quote
 
 import pandas as pd
@@ -1093,6 +1094,105 @@ def buat_excel_bytes(hasil_list, label_kosong, cfg):
 
 
 # ==================================================================
+# NOTIFIKASI WHATSAPP (FONNTE) - JALAN DI LATAR BELAKANG, TANPA TAMPILAN
+# ==================================================================
+# Secrets / env: FONNTE_TOKEN, WA_TARGET (boleh lebih dari satu nomor, pisah koma)
+# Opsional     : FONNTE_URL
+# Tidak pernah menampilkan apa pun di layar & tidak pernah membuat aplikasi error;
+# hasil kirim hanya dicetak ke log server.
+# ISI DI SINI (dipakai bila FONNTE_TOKEN / WA_TARGET tidak ada di Secrets/env).
+# WA_TARGET boleh lebih dari satu nomor, pisah koma. Contoh: "08123456789,08129876543"
+FONNTE_TOKEN_DEFAULT = "ISI_TOKEN_FONNTE_DI_SINI"
+WA_TARGET_DEFAULT = "ISI_NOMOR_WA_DI_SINI"
+
+
+def _ambil_rahasia(nama, default=""):
+    nilai = os.environ.get(nama, "")
+    if not nilai:
+        try:
+            nilai = st.secrets.get(nama, default)
+        except Exception:
+            nilai = default
+    return str(nilai or "").strip()
+
+
+def _fmt_angka(n):
+    try:
+        return f"{int(n):,}".replace(",", ".")
+    except Exception:
+        return str(n)
+
+
+def _fmt_desimal(n):
+    # 2184.5 -> "2.184,5" (format Indonesia)
+    return f"{n:,.1f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+def susun_teks_wa(nama_file, daftar, ada_estimasi):
+    wib = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=7)))
+    total_toko = sum(d["toko"] for d in daftar)
+    total_km = sum(d["km"] for d in daftar)
+    total_jam = sum(d["jam_total"] for d in daftar)
+    total_kosong = sum(d["kosong"] for d in daftar)
+
+    baris = [
+        f"🚚 *Optimasi Rute Selesai {wib:%H:%M} WIB*",
+        wib.strftime("%d-%m-%Y"),
+        "",
+        f"File: {nama_file}",
+        f"Jumlah rute: {_fmt_angka(len(daftar))}",
+        f"Total toko: {_fmt_angka(total_toko)}",
+        f"Total jarak: {_fmt_desimal(total_km)} km",
+        f"Jalan + bongkar: {_fmt_desimal(total_jam)} jam",
+    ]
+    if total_kosong:
+        baris.append(f"⚠️ Tanpa koordinat: {_fmt_angka(total_kosong)} baris")
+    if ada_estimasi:
+        baris.append("⚠️ Sebagian jarak memakai ESTIMASI (OSRM tidak terjangkau)")
+
+    baris += ["", "*Per rute*"]
+    maks = 15
+    for d in daftar[:maks]:
+        baris.append(f"• {d['rute']}: {d['toko']} toko, {_fmt_desimal(d['km'])} km, {_fmt_desimal(d['jam_total'])} jam")
+    if len(daftar) > maks:
+        baris.append(f"... dan {len(daftar) - maks} rute lainnya")
+    return "\n".join(baris)
+
+
+def _kirim_wa(url, token, target, pesan):
+    try:
+        r = requests.post(url, headers={"Authorization": token},
+                          data={"target": target, "message": pesan, "countryCode": "62"}, timeout=60)
+        try:
+            j = r.json()
+        except Exception:
+            j = {"status": False, "reason": f"HTTP {r.status_code}: {r.text[:200]}"}
+        ok = bool(j.get("status"))
+        print("[kirim_wa]", "OK   " if ok else "GAGAL", "->", j.get("reason") or j.get("detail") or "")
+        return ok
+    except Exception as e:
+        print("[kirim_wa] GAGAL ->", e)
+        return False
+
+
+def kirim_wa_latar(nama_file, daftar, ada_estimasi):
+    """Susun pesan lalu kirim lewat thread terpisah (tidak menahan / tidak menampilkan apa pun)."""
+    try:
+        token = _ambil_rahasia("FONNTE_TOKEN", FONNTE_TOKEN_DEFAULT)
+        target = _ambil_rahasia("WA_TARGET", WA_TARGET_DEFAULT)
+        url = _ambil_rahasia("FONNTE_URL") or "https://api.fonnte.com/send"
+        kosong = [n for n, v in (("FONNTE_TOKEN", token), ("WA_TARGET", target))
+                  if not v or v.startswith("ISI_")]
+        if kosong:
+            print(f"[kirim_wa] Secret kosong: {', '.join(kosong)} - WA tidak dikirim.")
+            return
+        pesan = susun_teks_wa(nama_file, daftar, ada_estimasi)
+        threading.Thread(target=_kirim_wa, args=(url, token, target, pesan), daemon=True).start()
+    except Exception as e:
+        print(f"[kirim_wa] error: {e}")
+
+
+# ==================================================================
 # ANTARMUKA PENGGUNA (STREAMLIT UI)
 # ==================================================================
 st.title("🚚 Optimasi & Perencanaan Rute Pengiriman")
@@ -1203,6 +1303,13 @@ if uploaded_file is not None:
         st.session_state["osrm_servers"] = list(OSRM_BASE_URLS)
         st.session_state["ada_estimasi"] = any(
             x["sumber"] == "ESTIMASI" for res in hasil_list for x in res["rows"]
+        )
+
+        # Kirim ringkasan ke WhatsApp di belakang layar (tidak ada tampilan apa pun)
+        kirim_wa_latar(
+            st.session_state["nama_excel"],
+            daftar_ringkas,
+            st.session_state["ada_estimasi"],
         )
 
 if "hasil_excel" in st.session_state:
