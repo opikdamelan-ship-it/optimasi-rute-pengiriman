@@ -313,10 +313,10 @@ def validasi_koordinat(df, p_lat, p_lng, batas_km, label_col=None):
                 j_baru = _jarak_aman(n_lat, n_lng, p_lat, p_lng)
             else:
                 status, alasan, n_lat, n_lng, j_baru = (
-                    "DITANDAI", "Tidak bisa diperbaiki otomatis - perbaiki di Odoo", None, None, None
+                    "DITANDAI", "Tidak bisa diperbaiki otomatis - SCH ini tidak diproses, perbaiki di Odoo", None, None, None
                 )
             laporan[kunci] = {
-                "status": status, "nama": nama, "sch": set(),
+                "status": status, "nama": nama, "sch": set(), "idx": set(),
                 "lat_asli": float(lat), "lng_asli": float(lng),
                 "lat_baru": n_lat, "lng_baru": n_lng,
                 "jarak_asli": _jarak_aman(lat, lng, p_lat, p_lng),
@@ -324,6 +324,7 @@ def validasi_koordinat(df, p_lat, p_lng, batas_km, label_col=None):
             }
         entri = laporan[kunci]
         entri["baris"] += 1
+        entri["idx"].add(idx)
         if sch:
             entri["sch"].add(sch)
 
@@ -1347,6 +1348,52 @@ def _kirim_wa(url, token, target, pesan):
         return False
 
 
+def susun_teks_wa_koordinat(nama_file, koreksi, dihentikan):
+    wib = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=7)))
+    baris = [
+        f"⚠️ *Koordinat Tidak Wajar {wib:%H:%M} WIB*",
+        wib.strftime("%d-%m-%Y"),
+        "",
+        f"File: {nama_file}",
+    ]
+    if dihentikan:
+        baris += ["", f"🛑 *Jadwal DIHENTIKAN (tidak diproses): {len(dihentikan)}*"]
+        for d in dihentikan[:10]:
+            baris.append(f"• {d['sch']}")
+            for nm, la, ln in d["toko"][:5]:
+                baris.append(f"   - {nm} ({la:.5f}, {ln:.5f})")
+        if len(dihentikan) > 10:
+            baris.append(f"... dan {len(dihentikan) - 10} jadwal lainnya")
+    dikoreksi = [e for e in koreksi if e["status"] == "DIKOREKSI"]
+    if dikoreksi:
+        baris += ["", f"🔧 *Dikoreksi otomatis: {len(dikoreksi)} toko*"]
+        for e in dikoreksi[:10]:
+            baris.append(f"• {e['nama']}: {e['alasan']}")
+        if len(dikoreksi) > 10:
+            baris.append(f"... dan {len(dikoreksi) - 10} toko lainnya")
+    baris += ["", "Mohon perbaiki koordinat di Odoo, lalu ekspor ulang."]
+    return "\n".join(baris)
+
+
+def kirim_wa_koordinat(nama_file, koreksi, dihentikan):
+    """Kirim peringatan koordinat lewat thread terpisah (diam-diam, tidak membuat aplikasi error)."""
+    try:
+        if not koreksi:
+            return
+        token = _ambil_rahasia("FONNTE_TOKEN", FONNTE_TOKEN_DEFAULT)
+        target = _ambil_rahasia("WA_TARGET", WA_TARGET_DEFAULT)
+        url = _ambil_rahasia("FONNTE_URL") or "https://api.fonnte.com/send"
+        kosong = [n for n, v in (("FONNTE_TOKEN", token), ("WA_TARGET", target))
+                  if not v or v.startswith("ISI_")]
+        if kosong:
+            print(f"[kirim_wa] Secret kosong: {', '.join(kosong)} - WA koordinat tidak dikirim.")
+            return
+        pesan = susun_teks_wa_koordinat(nama_file, koreksi, dihentikan)
+        threading.Thread(target=_kirim_wa, args=(url, token, target, pesan), daemon=True).start()
+    except Exception as e:
+        print(f"[kirim_wa] error koordinat: {e}")
+
+
 def kirim_wa_latar(nama_file, daftar, ada_estimasi):
     """Susun pesan lalu kirim lewat thread terpisah (tidak menahan / tidak menampilkan apa pun)."""
     try:
@@ -1362,6 +1409,37 @@ def kirim_wa_latar(nama_file, daftar, ada_estimasi):
         threading.Thread(target=_kirim_wa, args=(url, token, target, pesan), daemon=True).start()
     except Exception as e:
         print(f"[kirim_wa] error: {e}")
+
+
+def tampilkan_peringatan_koordinat():
+    dihentikan = st.session_state.get("dihentikan") or []
+    koreksi = st.session_state.get("koreksi") or []
+    if dihentikan:
+        daftar = "\n".join(
+            f"- **{d['sch']}**: " + "; ".join(f"{nm} ({la:.5f}, {ln:.5f})" for nm, la, ln in d["toko"])
+            for d in dihentikan
+        )
+        st.error(
+            f"🛑 {len(dihentikan)} jadwal DIHENTIKAN (tidak diproses) karena koordinat tidak wajar "
+            f"dan tidak bisa diperbaiki otomatis. Perbaiki di Odoo lalu ekspor ulang:\n\n{daftar}"
+        )
+    if koreksi:
+        n_fix = sum(1 for e in koreksi if e["status"] == "DIKOREKSI")
+        n_tandai = len(koreksi) - n_fix
+        st.warning(
+            f"Koordinat tidak wajar: {n_fix} dikoreksi otomatis, {n_tandai} tidak bisa diperbaiki. "
+            f"Data aslinya tetap perlu dibetulkan di Odoo."
+        )
+        st.dataframe(
+            pd.DataFrame([{
+                "Status": e["status"], "Toko": e["nama"], "SCH": e["sch"],
+                "Lat Asli": e["lat_asli"], "Lng Asli": e["lng_asli"],
+                "Lat Dipakai": e["lat_baru"], "Lng Dipakai": e["lng_baru"],
+                "Jarak Asli (km)": round(e["jarak_asli"], 1) if e["jarak_asli"] is not None else None,
+                "Keterangan": e["alasan"], "Jml Baris": e["baris"],
+            } for e in koreksi]),
+            use_container_width=True, hide_index=True,
+        )
 
 
 # ==================================================================
@@ -1437,6 +1515,9 @@ if uploaded_file is not None:
             "koreksi": [],
         }
 
+        for k_lama in ("hasil_excel", "nama_excel", "daftar_ringkas", "peta_preview", "dihentikan", "koreksi"):
+            st.session_state.pop(k_lama, None)
+
         with st.status("Memproses data pengiriman...", expanded=True) as status:
             df = baca_file_upload(uploaded_file)
             df = gabungkan_5_proses_csv(df, status_box=status)
@@ -1476,6 +1557,44 @@ if uploaded_file is not None:
                 groups = [(str(k), g) for k, g in df.groupby(group_col, sort=False)]
             else:
                 groups = [("SEMUA", df)]
+
+            dihentikan = []
+            idx_salah = {}
+            for e in koreksi:
+                if e["status"] == "DITANDAI":
+                    for i in e["idx"]:
+                        idx_salah[i] = e
+            if idx_salah:
+                groups_ok = []
+                for nama_g, gdata in groups:
+                    kena = {}
+                    for i in gdata.index:
+                        if i in idx_salah:
+                            kena[id(idx_salah[i])] = idx_salah[i]
+                    if kena:
+                        sch = ""
+                        if "name" in gdata.columns:
+                            v = gdata["name"].dropna()
+                            sch = str(v.iloc[0]).strip() if len(v) else ""
+                        dihentikan.append({
+                            "sch": sch or nama_g, "rute": nama_g,
+                            "toko": [(e["nama"], e["lat_asli"], e["lng_asli"]) for e in kena.values()],
+                        })
+                    else:
+                        groups_ok.append((nama_g, gdata))
+                groups = groups_ok
+            st.session_state["dihentikan"] = dihentikan
+
+            if koreksi:
+                kirim_wa_koordinat(uploaded_file.name, koreksi, dihentikan)
+            if dihentikan:
+                status.write(f"🛑 {len(dihentikan)} jadwal dihentikan karena koordinat salah: "
+                             + ", ".join(d["sch"] for d in dihentikan))
+
+            if not groups:
+                status.update(label="Semua jadwal dihentikan: koordinat tidak wajar", state="error")
+                tampilkan_peringatan_koordinat()
+                st.stop()
 
             hasil_list = []
             prog_bar = st.progress(0, text="Menghitung rute...")
@@ -1535,24 +1654,7 @@ if "hasil_excel" in st.session_state:
             else:
                 st.write("Tidak ada error tercatat (kemungkinan hasil dari proses sebelumnya).")
 
-    koreksi_tampil = st.session_state.get("koreksi") or []
-    if koreksi_tampil:
-        n_fix = sum(1 for e in koreksi_tampil if e["status"] == "DIKOREKSI")
-        n_tandai = len(koreksi_tampil) - n_fix
-        st.warning(
-            f"Ada {len(koreksi_tampil)} koordinat tidak wajar: {n_fix} dikoreksi otomatis, "
-            f"{n_tandai} dikeluarkan dari rute (ditandai). Perbaiki data aslinya di Odoo."
-        )
-        st.dataframe(
-            pd.DataFrame([{
-                "Status": e["status"], "Toko": e["nama"], "SCH": e["sch"],
-                "Lat Asli": e["lat_asli"], "Lng Asli": e["lng_asli"],
-                "Lat Dipakai": e["lat_baru"], "Lng Dipakai": e["lng_baru"],
-                "Jarak Asli (km)": round(e["jarak_asli"], 1) if e["jarak_asli"] is not None else None,
-                "Keterangan": e["alasan"], "Jml Baris": e["baris"],
-            } for e in koreksi_tampil]),
-            use_container_width=True, hide_index=True,
-        )
+    tampilkan_peringatan_koordinat()
 
     st.subheader("📋 Ringkasan Rute")
     df_ringkas = pd.DataFrame(st.session_state["daftar_ringkas"])
