@@ -1,5 +1,6 @@
 import io
 import os
+import csv
 import math
 import time
 import shutil
@@ -157,17 +158,64 @@ def cari_koordinat_nominatim(nama_toko, kota_default="Bandung, Indonesia"):
     return None, None
 
 
+def _decode_csv(raw):
+    for enc in ("utf-8-sig", "latin-1"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def _deteksi_pemisah(baris_pertama):
+    hitung = {sep: baris_pertama.count(sep) for sep in (",", ";", "\t")}
+    sep = max(hitung, key=hitung.get)
+    return sep if hitung[sep] > 0 else ","
+
+
+def _csv_bungkus_kutip(teks):
+    """CSV rusak: tiap baris dibungkus kutip sekali lagi sehingga terbaca 1 kolom.
+    Return teks yang sudah dibuka bungkusnya, atau None bila bukan kasus ini."""
+    try:
+        rows = [r for r in csv.reader(io.StringIO(teks)) if r]
+    except csv.Error:
+        return None
+    if len(rows) < 2 or any(len(r) != 1 for r in rows):
+        return None
+    isi = [r[0] for r in rows]
+    if not any(sep in isi[0] for sep in (",", ";", "\t")):
+        return None
+    return "\n".join(isi)
+
+
+def _baca_csv_bytes(raw):
+    teks = _decode_csv(raw)
+    df = None
+    try:
+        df = pd.read_csv(io.StringIO(teks), sep=None, engine="python")
+    except Exception:
+        df = None
+
+    perlu_buka = df is None or (
+        df.shape[1] == 1 and any(sep in str(df.columns[0]) for sep in (",", ";", "\t"))
+    )
+    if perlu_buka:
+        terbuka = _csv_bungkus_kutip(teks)
+        if terbuka is not None:
+            sep = _deteksi_pemisah(terbuka.split("\n", 1)[0])
+            df = pd.read_csv(io.StringIO(terbuka), sep=sep)
+    if df is None:
+        raise ValueError("File CSV tidak bisa dibaca. Ekspor ulang dari Odoo.")
+    return df
+
+
 def baca_file_upload(uploaded_file):
     ext = os.path.splitext(uploaded_file.name)[1].lower()
     if ext == ".csv":
-        raw = uploaded_file.getvalue()
-        try:
-            df = pd.read_csv(io.BytesIO(raw), sep=None, engine="python", encoding="utf-8-sig")
-        except UnicodeDecodeError:
-            df = pd.read_csv(io.BytesIO(raw), sep=None, engine="python", encoding="latin-1")
+        df = _baca_csv_bytes(uploaded_file.getvalue())
     else:
         df = pd.read_excel(uploaded_file)
-    df.columns = [str(c).strip() for c in df.columns]
+    df.columns = [str(c).strip().strip('"').strip() for c in df.columns]
     return df
 
 
@@ -196,6 +244,99 @@ def haversine_km(lat1, lng1, lat2, lng2):
     dl = math.radians(lng2 - lng1)
     a = math.sin(dphi / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
     return 2 * r * math.asin(math.sqrt(a))
+
+
+# ------------------------------------------------------------------
+# Validasi & koreksi koordinat (di luar Indonesia / terlalu jauh dari titik berangkat)
+# ------------------------------------------------------------------
+INDO_LAT = (-11.5, 6.5)
+INDO_LNG = (94.5, 141.5)
+BATAS_JARAK_DEFAULT_KM = 300
+
+
+def _jarak_aman(lat1, lng1, lat2, lng2):
+    """Jarak garis lurus (km); None bila koordinat di luar rentang bumi."""
+    if not (-90 <= lat1 <= 90 and -90 <= lat2 <= 90 and -180 <= lng1 <= 180 and -180 <= lng2 <= 180):
+        return None
+    return haversine_km(lat1, lng1, lat2, lng2)
+
+
+def _koordinat_wajar(lat, lng, p_lat, p_lng, batas_km):
+    if not (INDO_LAT[0] <= lat <= INDO_LAT[1] and INDO_LNG[0] <= lng <= INDO_LNG[1]):
+        return False
+    if batas_km and batas_km > 0:
+        j = _jarak_aman(lat, lng, p_lat, p_lng)
+        if j is None or j > batas_km:
+            return False
+    return True
+
+
+def validasi_koordinat(df, p_lat, p_lng, batas_km, label_col=None):
+    """Cek tiap koordinat terhadap titik berangkat.
+    - Wajar: dibiarkan.
+    - Tidak wajar tapi ada perbaikan jelas (minus dibalik / lat-lng tertukar): dikoreksi.
+    - Tidak wajar dan tidak bisa diperbaiki: dikosongkan (masuk sheet 'Tanpa Koordinat').
+    Return (df_baru, daftar_laporan)."""
+    df = df.copy()
+    laporan = {}
+
+    for idx in df.index:
+        lat, lng = df.at[idx, COL_LAT], df.at[idx, COL_LNG]
+        if pd.isna(lat) or pd.isna(lng):
+            continue
+        if _koordinat_wajar(lat, lng, p_lat, p_lng, batas_km):
+            continue
+
+        kandidat = [
+            ("Tanda minus longitude dibalik", lat, -lng),
+            ("Tanda minus latitude dibalik", -lat, lng),
+            ("Latitude & longitude tertukar", lng, lat),
+            ("Lat & lng tertukar, minus longitude dibalik", -lng, lat),
+            ("Lat & lng tertukar, minus latitude dibalik", lng, -lat),
+            ("Tanda minus lat & lng dibalik", -lat, -lng),
+        ]
+        hasil = None
+        for alasan, n_lat, n_lng in kandidat:
+            if _koordinat_wajar(n_lat, n_lng, p_lat, p_lng, batas_km):
+                hasil = (alasan, n_lat, n_lng)
+                break
+
+        nama = str(df.at[idx, label_col]).strip() if label_col and label_col in df.columns and pd.notna(df.at[idx, label_col]) else f"Baris {idx + 2}"
+        sch = ""
+        if "name" in df.columns and pd.notna(df.at[idx, "name"]):
+            sch = str(df.at[idx, "name"]).strip()
+
+        kunci = (nama, round(float(lat), 6), round(float(lng), 6))
+        if kunci not in laporan:
+            if hasil:
+                status, alasan, n_lat, n_lng = "DIKOREKSI", hasil[0], float(hasil[1]), float(hasil[2])
+                j_baru = _jarak_aman(n_lat, n_lng, p_lat, p_lng)
+            else:
+                status, alasan, n_lat, n_lng, j_baru = (
+                    "DITANDAI", "Tidak bisa diperbaiki otomatis - perbaiki di Odoo", None, None, None
+                )
+            laporan[kunci] = {
+                "status": status, "nama": nama, "sch": set(),
+                "lat_asli": float(lat), "lng_asli": float(lng),
+                "lat_baru": n_lat, "lng_baru": n_lng,
+                "jarak_asli": _jarak_aman(lat, lng, p_lat, p_lng),
+                "jarak_baru": j_baru, "alasan": alasan, "baris": 0,
+            }
+        entri = laporan[kunci]
+        entri["baris"] += 1
+        if sch:
+            entri["sch"].add(sch)
+
+        if entri["status"] == "DIKOREKSI":
+            df.at[idx, COL_LAT], df.at[idx, COL_LNG] = entri["lat_baru"], entri["lng_baru"]
+        else:
+            df.at[idx, COL_LAT], df.at[idx, COL_LNG] = float("nan"), float("nan")
+
+    daftar = list(laporan.values())
+    for e in daftar:
+        e["sch"] = ", ".join(sorted(e["sch"]))
+    daftar.sort(key=lambda e: (e["status"] != "DITANDAI", e["nama"]))
+    return df, daftar
 
 
 # ------------------------------------------------------------------
@@ -809,7 +950,7 @@ def buat_excel_bytes(hasil_list, label_kosong, cfg):
     wb = Workbook()
     ws_ring = wb.active
     ws_ring.title = "Ringkasan"
-    dipakai = {"ringkasan", "tanpa koordinat"}
+    dipakai = {"ringkasan", "tanpa koordinat", "koreksi koordinat"}
 
     if tampilkan_harian:
         lebar = {
@@ -1085,6 +1226,37 @@ def buat_excel_bytes(hasil_list, label_kosong, cfg):
                 tulis_baris(sh, r, [k, res.get("jadwal_no") or "", res["nama"], lab, dok])
                 r += 1
 
+        # Sheet Koreksi Koordinat
+        koreksi = cfg.get("koreksi") or []
+        if koreksi:
+            sh = wb.create_sheet("Koreksi Koordinat")
+            for k, v in {"A": 6, "B": 12, "C": 44, "D": 26, "E": 12, "F": 12, "G": 12,
+                         "H": 12, "I": 14, "J": 14, "K": 46, "L": 10}.items():
+                sh.column_dimensions[k].width = v
+            sh.cell(row=1, column=1, value="KOORDINAT TIDAK WAJAR (data aslinya perlu diperbaiki di Odoo)").font = f_judul
+            batas_txt = f"{cfg.get('batas_km', 0):g} km" if cfg.get("batas_km") else "nonaktif"
+            sh.cell(row=2, column=1, value=(
+                f"Acuan: {pabrik_name} ({pabrik_lat:.6f}, {pabrik_lng:.6f}) | Batas jarak: {batas_txt} | "
+                f"Wilayah: Indonesia"
+            ))
+            r = tulis_baris(sh, 4, [
+                "No", "Status", "Toko / Baris", "SCH", "Lat Asli", "Lng Asli",
+                "Lat Dipakai", "Lng Dipakai", "Jarak Asli (km)", "Jarak Dipakai (km)",
+                "Keterangan", "Jml Baris",
+            ], f_bold, fill_head)
+            for k, e in enumerate(koreksi, start=1):
+                tulis_baris(sh, r, [
+                    k, e["status"], e["nama"], e["sch"],
+                    e["lat_asli"], e["lng_asli"],
+                    e["lat_baru"] if e["lat_baru"] is not None else "-",
+                    e["lng_baru"] if e["lng_baru"] is not None else "-",
+                    round(e["jarak_asli"], 1) if e["jarak_asli"] is not None else "tidak valid",
+                    round(e["jarak_baru"], 1) if e["jarak_baru"] is not None else "-",
+                    e["alasan"], e["baris"],
+                ], f_bold if e["status"] == "DITANDAI" else None,
+                   fill_inap if e["status"] == "DITANDAI" else None)
+                r += 1
+
         bio = io.BytesIO()
         wb.save(bio)
         bio.seek(0)
@@ -1225,6 +1397,20 @@ with st.sidebar:
         pabrik_lng = st.number_input("Longitude", value=107.546261, format="%.6f")
 
     st.divider()
+    st.subheader("🧭 Validasi Koordinat")
+    cek_koordinat = st.checkbox(
+        "Cek & koreksi koordinat tidak wajar", value=True,
+        help="Koordinat di luar Indonesia atau terlalu jauh dari titik berangkat akan diperbaiki "
+             "(minus dibalik / lat-lng tertukar) atau ditandai.",
+    )
+    batas_km = st.number_input(
+        "Batas jarak dari titik berangkat (km)", min_value=0, max_value=5000,
+        value=BATAS_JARAK_DEFAULT_KM, step=50, disabled=not cek_koordinat,
+        help="Toko lebih jauh dari batas ini dianggap salah koordinat. Isi 0 untuk mematikan cek jarak "
+             "(cek wilayah Indonesia tetap jalan).",
+    )
+
+    st.divider()
     st.subheader("🗺️ Opsi Tambahan")
     tampilkan_harian = st.checkbox("Hitung pembagian hari & jadwal menginap", value=False)
     make_map = st.checkbox("Sertakan gambar peta di Excel", value=True)
@@ -1247,6 +1433,8 @@ if uploaded_file is not None:
             "tampilkan_harian": tampilkan_harian,
             "make_map": make_map,
             "map_basemap": map_basemap,
+            "batas_km": batas_km if cek_koordinat else 0,
+            "koreksi": [],
         }
 
         with st.status("Memproses data pengiriman...", expanded=True) as status:
@@ -1262,6 +1450,18 @@ if uploaded_file is not None:
 
             for col in (COL_LAT, COL_LNG):
                 df[col] = bersihkan_angka(df[col])
+
+            koreksi = []
+            if cek_koordinat:
+                df, koreksi = validasi_koordinat(
+                    df, pabrik_lat, pabrik_lng, batas_km, pilih_kolom(df, LABEL_CANDIDATES)
+                )
+                if koreksi:
+                    n_fix = sum(1 for e in koreksi if e["status"] == "DIKOREKSI")
+                    n_tandai = len(koreksi) - n_fix
+                    status.write(f"⚠️ Koordinat tidak wajar: {n_fix} dikoreksi, {n_tandai} ditandai (lihat ringkasan).")
+            cfg["koreksi"] = koreksi
+            st.session_state["koreksi"] = koreksi
 
             if "total" in df.columns and df["total"].notna().any():
                 pos = list(df.columns).index("total")
@@ -1334,6 +1534,25 @@ if "hasil_excel" in st.session_state:
                     st.code(f"{jml}x  {alasan}")
             else:
                 st.write("Tidak ada error tercatat (kemungkinan hasil dari proses sebelumnya).")
+
+    koreksi_tampil = st.session_state.get("koreksi") or []
+    if koreksi_tampil:
+        n_fix = sum(1 for e in koreksi_tampil if e["status"] == "DIKOREKSI")
+        n_tandai = len(koreksi_tampil) - n_fix
+        st.warning(
+            f"Ada {len(koreksi_tampil)} koordinat tidak wajar: {n_fix} dikoreksi otomatis, "
+            f"{n_tandai} dikeluarkan dari rute (ditandai). Perbaiki data aslinya di Odoo."
+        )
+        st.dataframe(
+            pd.DataFrame([{
+                "Status": e["status"], "Toko": e["nama"], "SCH": e["sch"],
+                "Lat Asli": e["lat_asli"], "Lng Asli": e["lng_asli"],
+                "Lat Dipakai": e["lat_baru"], "Lng Dipakai": e["lng_baru"],
+                "Jarak Asli (km)": round(e["jarak_asli"], 1) if e["jarak_asli"] is not None else None,
+                "Keterangan": e["alasan"], "Jml Baris": e["baris"],
+            } for e in koreksi_tampil]),
+            use_container_width=True, hide_index=True,
+        )
 
     st.subheader("📋 Ringkasan Rute")
     df_ringkas = pd.DataFrame(st.session_state["daftar_ringkas"])
