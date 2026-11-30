@@ -1,5 +1,6 @@
 import io
 import os
+import re
 import csv
 import math
 import time
@@ -338,6 +339,53 @@ def validasi_koordinat(df, p_lat, p_lng, batas_km, label_col=None):
         e["sch"] = ", ".join(sorted(e["sch"]))
     daftar.sort(key=lambda e: (e["status"] != "DITANDAI", e["nama"]))
     return df, daftar
+
+
+# ------------------------------------------------------------------
+# Lokasi tambahan di luar Odoo (titipan, dll.)
+# ------------------------------------------------------------------
+JENIS_PROSES = ["Picking", "Exchange", "Return", "Others", "Forward"]
+
+
+def parse_koordinat(teks):
+    """Ambil (lat, lng) dari teks seperti '-6.9035, 106.8847'. Desimal harus pakai titik."""
+    angka = re.findall(r"-?\d+(?:\.\d+)?", str(teks or ""))
+    if len(angka) != 2:
+        return None
+    lat, lng = float(angka[0]), float(angka[1])
+    if not (-90 <= lat <= 90 and -180 <= lng <= 180):
+        return None
+    return lat, lng
+
+
+def sisipkan_lokasi_manual(df, daftar):
+    """Sisipkan lokasi tambahan ke akhir kelompok SCH tujuan.
+    Return (df_baru, daftar_yang_SCH-nya_tidak_ditemukan)."""
+    df = df.reset_index(drop=True)
+    tidak_ketemu = []
+    if "name" not in df.columns:
+        return df, list(daftar)
+    for d in daftar:
+        sch_ff = df["name"].ffill().astype(str).str.strip()
+        posisi = df.index[sch_ff == str(d["sch"]).strip()]
+        if len(posisi) == 0:
+            tidak_ketemu.append(d)
+            continue
+        akhir = posisi[-1]
+        baru = {c: None for c in df.columns}
+        baru["name"] = d["sch"]
+        if "list_rute" in df.columns:
+            baru["list_rute"] = df["list_rute"].ffill().loc[akhir]
+        baru["picking_line/name"] = f"[{d['jenis']}] {d['nama']} (manual)"
+        baru[COL_LAT] = d["lat"]
+        baru[COL_LNG] = d["lng"]
+        if "dokumen" in df.columns:
+            baru["dokumen"] = d["jenis"]
+        df = pd.concat(
+            [df.iloc[:akhir + 1], pd.DataFrame([baru]), df.iloc[akhir + 1:]],
+            ignore_index=True,
+        )
+    return df, tidak_ketemu
 
 
 # ------------------------------------------------------------------
@@ -1500,6 +1548,76 @@ uploaded_file = st.file_uploader(
 )
 
 if uploaded_file is not None:
+    try:
+        df_intip = baca_file_upload(uploaded_file)
+    except Exception:
+        df_intip = None
+    sch_opsi = []
+    if df_intip is not None and "name" in df_intip.columns:
+        sch_opsi = [
+            x for x in df_intip["name"].dropna().astype(str).str.strip().unique()
+            if x and x.lower() != "nan"
+        ]
+
+    if "lokasi_tambahan" not in st.session_state:
+        st.session_state["lokasi_tambahan"] = []
+
+    with st.expander(
+        f"➕ Tambah lokasi di luar Odoo (titipan, dll.) - {len(st.session_state['lokasi_tambahan'])} lokasi",
+        expanded=bool(st.session_state["lokasi_tambahan"]),
+    ):
+        if not sch_opsi:
+            st.info("Nomor scheduling (kolom 'name') tidak ditemukan di file, jadi fitur ini tidak bisa dipakai.")
+        else:
+            with st.form("form_tambah_lokasi", clear_on_submit=True):
+                f1, f2 = st.columns(2)
+                sch_pilih = f1.selectbox("Nomor Scheduling", sch_opsi)
+                jenis_pilih = f2.selectbox("Jenis proses", JENIS_PROSES)
+                nama_toko = st.text_input("Nama toko")
+                koor_txt = st.text_input(
+                    "Koordinat (Latitude, Longitude)", placeholder="-6.9035, 106.8847",
+                    help="Salin dari Google Maps (klik kanan di lokasi, lalu klik angka koordinat). "
+                         "Desimal pakai titik, dipisah koma atau spasi.",
+                )
+                kirim_form = st.form_submit_button("➕ Tambah ke daftar")
+            if kirim_form:
+                hasil_koor = parse_koordinat(koor_txt)
+                if not nama_toko.strip():
+                    st.error("Nama toko wajib diisi.")
+                elif hasil_koor is None:
+                    st.error("Koordinat tidak terbaca. Contoh yang benar: -6.9035, 106.8847 (desimal pakai titik).")
+                else:
+                    st.session_state["lokasi_tambahan"].append({
+                        "sch": sch_pilih, "jenis": jenis_pilih, "nama": nama_toko.strip(),
+                        "lat": hasil_koor[0], "lng": hasil_koor[1],
+                    })
+                    st.toast("Lokasi ditambahkan ke daftar")
+                    st.rerun()
+
+        if st.session_state["lokasi_tambahan"]:
+            st.markdown("**Daftar lokasi tambahan:**")
+            for i, it in enumerate(list(st.session_state["lokasi_tambahan"])):
+                k = st.columns([3, 2, 4, 3, 1])
+                k[0].write(it["sch"])
+                k[1].write(it["jenis"])
+                k[2].write(it["nama"])
+                wajar = _koordinat_wajar(
+                    it["lat"], it["lng"], pabrik_lat, pabrik_lng, batas_km if cek_koordinat else 0
+                )
+                k[3].write(f"{it['lat']:.5f}, {it['lng']:.5f}" + ("" if wajar else " ⚠️"))
+                if k[4].button("🗑️", key=f"hapus_lokasi_{i}"):
+                    st.session_state["lokasi_tambahan"].pop(i)
+                    st.rerun()
+            if any(
+                not _koordinat_wajar(it["lat"], it["lng"], pabrik_lat, pabrik_lng, batas_km if cek_koordinat else 0)
+                for it in st.session_state["lokasi_tambahan"]
+            ):
+                st.warning("Tanda ⚠️ = koordinat di luar Indonesia atau terlalu jauh dari titik berangkat. "
+                           "Periksa lagi, bisa jadi salah ketik (minus atau lat-lng tertukar).")
+            if st.button("Kosongkan semua"):
+                st.session_state["lokasi_tambahan"] = []
+                st.rerun()
+
     if st.button("🚀 Hitung & Optimasi Rute", type="primary", use_container_width=True):
         cfg = {
             "pabrik_lat": pabrik_lat,
@@ -1521,6 +1639,16 @@ if uploaded_file is not None:
         with st.status("Memproses data pengiriman...", expanded=True) as status:
             df = baca_file_upload(uploaded_file)
             df = gabungkan_5_proses_csv(df, status_box=status)
+
+            lokasi_extra = st.session_state.get("lokasi_tambahan") or []
+            if lokasi_extra:
+                df, tak_ketemu = sisipkan_lokasi_manual(df, lokasi_extra)
+                n_ok = len(lokasi_extra) - len(tak_ketemu)
+                if n_ok:
+                    status.write(f"➕ {n_ok} lokasi tambahan (manual) ditambahkan ke jadwal.")
+                if tak_ketemu:
+                    status.write("⚠️ Dilewati karena nomor SCH tidak ada di file: "
+                                 + ", ".join(f"{d['nama']} ({d['sch']})" for d in tak_ketemu))
 
             missing_cols = [c for c in (COL_LAT, COL_LNG) if c not in df.columns]
             if missing_cols:
